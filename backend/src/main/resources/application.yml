@@ -96,6 +96,17 @@ app:
     similarity-threshold: 0.1
     full-doc-chunk-threshold: 15   # docs with ≤ this many chunks → send full text
 
+  # ---- TinyFish Web Search ----
+  tinyfish:
+    api-key: ${TINYFISH_API_KEY:}
+    search-url: https://api.search.tinyfish.ai
+    fetch-url: https://api.fetch.tinyfish.ai
+    max-search-results: 5
+    max-fetch-urls: 3
+    search-timeout-ms: 10000
+    fetch-timeout-ms: 15000
+    enabled: ${TINYFISH_ENABLED:true}
+
   # ---- CORS ----
   cors:
     allowed-origins: http://localhost:5173,https://ai-rag-chat-bot.vercel.app/

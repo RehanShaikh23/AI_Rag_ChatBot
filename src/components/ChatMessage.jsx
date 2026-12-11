@@ -49,9 +49,27 @@ export function UserMessage({ text }) {
   );
 }
 
-export function BotMessage({ text, code }) {
+function getSafeHttpUrl(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function BotMessage({ text, code, webSources }) {
   // If code is passed directly, use it; otherwise try to extract from text
   const codeBlock = code || extractCodeBlock(text);
+  const safeSources = Array.isArray(webSources)
+    ? webSources
+        .map((source) => ({ ...source, parsedUrl: getSafeHttpUrl(source?.url) }))
+        .filter((source) => source.parsedUrl !== null)
+    : [];
 
   return (
     <div className="message">
@@ -64,6 +82,38 @@ export function BotMessage({ text, code }) {
           {formatText(text)}
           {codeBlock && <CodeBlock lang={codeBlock.lang} content={codeBlock.content} />}
         </div>
+        {safeSources.length > 0 && (
+          <div className="web-sources">
+            <span className="web-sources-label">
+              <span className="material-symbols-outlined">language</span>
+              Sources
+            </span>
+            <div className="web-sources-list">
+              {safeSources.map((source, i) => (
+                <a
+                  key={`${source.url}-${i}`}
+                  href={source.parsedUrl.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="web-source-chip"
+                  title={source.parsedUrl.href}
+                >
+                  <img
+                    src={`https://www.google.com/s2/favicons?sz=16&domain=${encodeURIComponent(source.parsedUrl.hostname)}`}
+                    alt=""
+                    className="web-source-favicon"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                  />
+                  <span className="web-source-title">
+                    {source.title || source.siteName || source.parsedUrl.hostname}
+                  </span>
+                </a>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

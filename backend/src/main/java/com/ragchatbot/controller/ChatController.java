@@ -1,5 +1,6 @@
 package com.ragchatbot.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragchatbot.dto.ApiResponse;
 import com.ragchatbot.dto.chat.ChatRequest;
 import com.ragchatbot.dto.chat.ChatResponse;
@@ -16,7 +17,9 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/chat")
@@ -26,6 +29,7 @@ import java.util.List;
 public class ChatController {
 
     private final ChatService chatService;
+    private final ObjectMapper objectMapper;
 
     @PostMapping
     @Operation(summary = "Send a message and receive a complete AI response")
@@ -76,7 +80,14 @@ public class ChatController {
                     try {
                         chatService.saveStreamedResponse(ctx.conversationId(), fullResponse.toString());
                         emitter.send("data: [DONE]\n\n", MediaType.TEXT_PLAIN);
-                        emitter.send("data: {\"conversationId\":" + ctx.conversationId() + "}\n\n",
+
+                        Map<String, Object> meta = new LinkedHashMap<>();
+                        meta.put("conversationId", ctx.conversationId());
+                        meta.put("webSearchUsed", ctx.webSearchUsed());
+                        if (ctx.webSources() != null && !ctx.webSources().isEmpty()) {
+                            meta.put("webSources", ctx.webSources());
+                        }
+                        emitter.send("data: " + objectMapper.writeValueAsString(meta) + "\n\n",
                                      MediaType.TEXT_PLAIN);
                         emitter.complete();
                     } catch (IOException e) {
@@ -104,4 +115,3 @@ public class ChatController {
         return ResponseEntity.ok(ApiResponse.ok(messages));
     }
 }
-

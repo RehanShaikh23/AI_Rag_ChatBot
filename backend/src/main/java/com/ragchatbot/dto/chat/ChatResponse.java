@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.*;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 @Getter @Setter
 @NoArgsConstructor @AllArgsConstructor
@@ -19,6 +20,8 @@ public class ChatResponse {
     private CodeBlock codeBlock;
     private Integer tokenCount;
     private boolean ragUsed;
+    private boolean webSearchUsed;
+    private List<WebSource> webSources;
     private LocalDateTime createdAt;
 
     @Getter @Setter
@@ -27,5 +30,15 @@ public class ChatResponse {
     public static class CodeBlock {
         private String lang;
         private String content;
+    }
+
+    @Getter @Setter
+    @NoArgsConstructor @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class WebSource {
+        private String title;
+        private String url;
+        private String siteName;
     }
 }

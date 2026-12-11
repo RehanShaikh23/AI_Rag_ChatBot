@@ -6,6 +6,7 @@ import com.ragchatbot.ai.AiChatService;
 import com.ragchatbot.ai.RagService;
 import com.ragchatbot.dto.chat.ChatRequest;
 import com.ragchatbot.dto.chat.ChatResponse;
+import com.ragchatbot.dto.websearch.WebSearchResult;
 import com.ragchatbot.entity.ChatMessage;
 import com.ragchatbot.entity.ChatMessage.MessageRole;
 import com.ragchatbot.entity.Conversation;
@@ -22,6 +23,7 @@ import reactor.core.publisher.Flux;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.regex.Matcher;
@@ -29,7 +31,7 @@ import java.util.regex.Pattern;
 
 /**
  * Orchestrates the full chat flow:
- * save user message → RAG lookup → AI call → save response → return.
+ * save user message → RAG lookup → web search (if needed) → AI call → save response → return.
  */
 @Service
 @Slf4j
@@ -40,6 +42,7 @@ public class ChatService {
     private final ConversationService conversationService;
     private final AuthService authService;
     private final DocumentService documentService;
+    private final WebSearchService webSearchService;
     private final ChatMessageRepository chatMessageRepository;
     private final Executor chatExecutor;
     private final ObjectMapper objectMapper;
@@ -49,6 +52,7 @@ public class ChatService {
                        ConversationService conversationService,
                        AuthService authService,
                        DocumentService documentService,
+                       WebSearchService webSearchService,
                        ChatMessageRepository chatMessageRepository,
                        @Qualifier("chatExecutor") Executor chatExecutor,
                        ObjectMapper objectMapper) {
@@ -57,12 +61,19 @@ public class ChatService {
         this.conversationService = conversationService;
         this.authService = authService;
         this.documentService = documentService;
+        this.webSearchService = webSearchService;
         this.chatMessageRepository = chatMessageRepository;
         this.chatExecutor = chatExecutor;
         this.objectMapper = objectMapper;
     }
 
     private static final int MAX_CONTEXT_MESSAGES = 10;
+
+    private static final Set<String> TRIVIAL_GREETINGS = Set.of(
+            "hi", "hello", "hey", "hii", "yo", "sup",
+            "thanks", "thank you", "thx", "ok", "okay", "bye", "goodbye",
+            "good morning", "good afternoon", "good evening"
+    );
 
     // Regex to detect code blocks in AI responses: ```lang\n...\n```
     private static final Pattern CODE_BLOCK_PATTERN =
@@ -93,7 +104,6 @@ public class ChatService {
             return null;
         }
 
-        // Check document processing status before attempting RAG lookup
         Document doc = documentService.getDocumentEntity(documentId);
         if (doc != null && doc.getStatus() == DocumentStatus.FAILED) {
             log.warn("❌ Document {} has FAILED status — injecting error context", documentId);
@@ -114,31 +124,61 @@ public class ChatService {
         int threshold = ragService.getFullDocChunkThreshold();
 
         if (chunkCount > 0 && chunkCount <= threshold) {
-            // Small document → send the full text so nothing is missed
             log.info("📄 Document {} has {} chunks (≤ threshold {}) — using FULL document text",
                     documentId, chunkCount, threshold);
             String fullText = ragService.getFullDocumentText(documentId, userId);
             if (fullText != null) {
                 return fullText;
             }
-            // Fall through to similarity search if full-text fetch fails
             log.warn("⚠️ Full-text fetch returned null — falling back to similarity search");
         }
 
-        // Large document or fallback → use similarity search scoped to this document
         return ragService.searchRelevantContext(message, userId, documentId);
     }
 
     /**
-     * Send a message synchronously and get the full AI response.
+     * Perform web search if enabled, available, and either document RAG context
+     * is missing/incomplete or the AI hybrid router determines web info is needed.
      */
-    @Transactional
-    public ChatResponse sendMessage(ChatRequest request, String userEmail) {
-        log.info("Chat request from {} — conversationId: {}", userEmail, request.getConversationId());
+    private List<WebSearchResult> fetchWebSearchResults(
+            String message, String ragContext, boolean useWebSearch) {
+        if (!useWebSearch || !webSearchService.isAvailable()) {
+            log.debug("Web search skipped (useWebSearch={}, available={})",
+                    useWebSearch, webSearchService.isAvailable());
+            return List.of();
+        }
 
+        if (isTrivialGreeting(message)) {
+            log.debug("Skipping web search for conversational greeting");
+            return List.of();
+        }
+
+        boolean hasValidDocContext = ragContext != null && !ragContext.isBlank()
+                && !ragContext.startsWith("[DOCUMENT_ERROR]")
+                && !ragContext.startsWith("[DOCUMENT_PROCESSING]");
+
+        if (hasValidDocContext && !aiChatService.needsWebSearch(message, ragContext)) {
+            log.debug("Document RAG context covers query — skipping web search");
+            return List.of();
+        }
+
+        log.info("🌐 Triggering TinyFish web search");
+        return webSearchService.searchAndFetch(message,
+                "Answer the user's question with accurate, current information");
+    }
+
+    private boolean isTrivialGreeting(String message) {
+        if (message == null) return true;
+        String normalized = message.trim().toLowerCase().replaceAll("[!.?,]+$", "");
+        return normalized.isBlank() || TRIVIAL_GREETINGS.contains(normalized);
+    }
+
+    /**
+     * Shared context preparation for both synchronous and streaming chat flows.
+     */
+    private PreparedChat prepareChat(ChatRequest request, String userEmail) {
         User user = authService.getUserByEmail(userEmail);
 
-        // 1. Get or create conversation
         Conversation conversation;
         boolean isNewConversation = false;
         if (request.getConversationId() != null) {
@@ -149,20 +189,17 @@ public class ChatService {
             isNewConversation = true;
         }
 
-        // 2. Save user message
         ChatMessage userMsg = ChatMessage.builder()
                 .conversation(conversation)
                 .role(MessageRole.USER)
                 .content(request.getMessage())
                 .build();
-        userMsg = chatMessageRepository.save(userMsg);
+        chatMessageRepository.save(userMsg);
 
-        // 3. Auto-generate title from first message
         if (isNewConversation) {
             conversationService.autoGenerateTitle(conversation.getId(), request.getMessage());
         }
 
-        // 4. Resolve active document + build context IN PARALLEL
         Long activeDocId = resolveActiveDocumentId(request, user.getId());
 
         CompletableFuture<List<ChatMessage>> historyFuture = CompletableFuture.supplyAsync(() ->
@@ -175,51 +212,75 @@ public class ChatService {
                         : null,
                 chatExecutor);
 
-        // Wait for both to complete
         List<ChatMessage> historyEntities = historyFuture.join();
         String ragContext = ragFuture.join();
         boolean ragUsed = ragContext != null;
+
+        List<WebSearchResult> webResults = fetchWebSearchResults(
+                request.getMessage(), ragContext, request.isUseWebSearch());
+        String webContext = webSearchService.buildWebContext(webResults);
+        boolean webSearchUsed = webContext != null;
 
         List<ChatMessage> contextHistory = historyEntities.size() > 1
                 ? historyEntities.subList(0, historyEntities.size() - 1)
                 : List.of();
         List<Message> aiHistory = aiChatService.buildMessageHistory(contextHistory, MAX_CONTEXT_MESSAGES);
 
-        // 6. Call AI
-        String aiResponseText = aiChatService.chat(request.getMessage(), aiHistory, ragContext);
+        List<ChatResponse.WebSource> webSources = webSearchUsed
+                ? webResults.stream()
+                        .map(r -> ChatResponse.WebSource.builder()
+                                .title(r.getTitle())
+                                .url(r.getUrl())
+                                .siteName(r.getSiteName())
+                                .build())
+                        .toList()
+                : null;
 
-        // 7. Extract code block (if present)
+        return new PreparedChat(conversation, user.getId(), isNewConversation,
+                aiHistory, ragContext, webContext, ragUsed, webSearchUsed, webSources);
+    }
+
+    /**
+     * Send a message synchronously and get the full AI response.
+     */
+    @Transactional
+    public ChatResponse sendMessage(ChatRequest request, String userEmail) {
+        log.info("Chat request from {} — conversationId: {}", userEmail, request.getConversationId());
+
+        PreparedChat prepared = prepareChat(request, userEmail);
+        String aiResponseText = aiChatService.chat(
+                request.getMessage(), prepared.aiHistory(), prepared.ragContext(), prepared.webContext());
+
         ChatResponse.CodeBlock codeBlock = extractCodeBlock(aiResponseText);
-        String cleanedContent = codeBlock != null
-                ? aiResponseText.replaceFirst(CODE_BLOCK_PATTERN.pattern(), "").trim()
-                : aiResponseText;
 
-        // 8. Save assistant message
         ChatMessage botMsg = ChatMessage.builder()
-                .conversation(conversation)
+                .conversation(prepared.conversation())
                 .role(MessageRole.ASSISTANT)
                 .content(aiResponseText)
                 .codeBlock(codeBlock != null ? serializeCodeBlock(codeBlock) : null)
                 .build();
         botMsg = chatMessageRepository.save(botMsg);
 
-        log.info("Chat response saved — conversationId: {}, msgId: {}", conversation.getId(), botMsg.getId());
+        log.info("Chat response saved — conversationId: {}, msgId: {}",
+                prepared.conversation().getId(), botMsg.getId());
 
-        // Reload conversation for updated title
-        String title = conversation.getTitle();
-        if (isNewConversation) {
-            Conversation updated = conversationService.getConversationWithMessages(conversation.getId(), user.getId());
+        String title = prepared.conversation().getTitle();
+        if (prepared.isNewConversation()) {
+            Conversation updated = conversationService.getConversationWithMessages(
+                    prepared.conversation().getId(), prepared.userId());
             title = updated.getTitle();
         }
 
         return ChatResponse.builder()
                 .messageId(botMsg.getId())
-                .conversationId(conversation.getId())
+                .conversationId(prepared.conversation().getId())
                 .conversationTitle(title)
                 .role("ASSISTANT")
                 .content(aiResponseText)
                 .codeBlock(codeBlock)
-                .ragUsed(ragUsed)
+                .ragUsed(prepared.ragUsed())
+                .webSearchUsed(prepared.webSearchUsed())
+                .webSources(prepared.webSources())
                 .createdAt(botMsg.getCreatedAt())
                 .build();
     }
@@ -232,54 +293,13 @@ public class ChatService {
      * its own transaction instead.
      */
     public StreamContext prepareStream(ChatRequest request, String userEmail) {
-        User user = authService.getUserByEmail(userEmail);
+        PreparedChat prepared = prepareChat(request, userEmail);
 
-        Conversation conversation;
-        boolean isNewConversation = false;
-        if (request.getConversationId() != null) {
-            conversation = conversationService.getConversationWithMessages(
-                    request.getConversationId(), user.getId());
-        } else {
-            conversation = conversationService.createConversation(user, null);
-            isNewConversation = true;
-        }
+        Flux<String> stream = aiChatService.streamChat(
+                request.getMessage(), prepared.aiHistory(), prepared.ragContext(), prepared.webContext());
 
-        // Save user message
-        ChatMessage userMsg = ChatMessage.builder()
-                .conversation(conversation)
-                .role(MessageRole.USER)
-                .content(request.getMessage())
-                .build();
-        chatMessageRepository.save(userMsg);
-
-        if (isNewConversation) {
-            conversationService.autoGenerateTitle(conversation.getId(), request.getMessage());
-        }
-
-        // Resolve active document + build context IN PARALLEL
-        Long activeDocId = resolveActiveDocumentId(request, user.getId());
-
-        CompletableFuture<List<ChatMessage>> historyFuture = CompletableFuture.supplyAsync(() ->
-                chatMessageRepository.findByConversationIdOrderByCreatedAtAsc(conversation.getId()),
-                chatExecutor);
-
-        CompletableFuture<String> ragFuture = CompletableFuture.supplyAsync(() ->
-                request.isUseRag()
-                        ? fetchRagContext(request.getMessage(), user.getId(), activeDocId)
-                        : null,
-                chatExecutor);
-
-        List<ChatMessage> historyEntities = historyFuture.join();
-        String ragContext = ragFuture.join();
-
-        List<ChatMessage> contextHistory = historyEntities.size() > 1
-                ? historyEntities.subList(0, historyEntities.size() - 1)
-                : List.of();
-        List<Message> aiHistory = aiChatService.buildMessageHistory(contextHistory, MAX_CONTEXT_MESSAGES);
-
-        Flux<String> stream = aiChatService.streamChat(request.getMessage(), aiHistory, ragContext);
-
-        return new StreamContext(conversation.getId(), user.getId(), stream);
+        return new StreamContext(prepared.conversation().getId(), prepared.userId(),
+                stream, prepared.webSearchUsed(), prepared.webSources());
     }
 
     /**
@@ -287,11 +307,12 @@ public class ChatService {
      */
     @Transactional
     public void saveStreamedResponse(Long conversationId, String fullContent) {
+        ChatResponse.CodeBlock codeBlock = extractCodeBlock(fullContent);
         ChatMessage botMsg = ChatMessage.builder()
                 .conversation(Conversation.builder().id(conversationId).build())
                 .role(MessageRole.ASSISTANT)
                 .content(fullContent)
-                .codeBlock(extractCodeBlock(fullContent) != null ? serializeCodeBlock(extractCodeBlock(fullContent)) : null)
+                .codeBlock(codeBlock != null ? serializeCodeBlock(codeBlock) : null)
                 .build();
         chatMessageRepository.save(botMsg);
         log.debug("Saved streamed response for conversation {}", conversationId);
@@ -303,19 +324,15 @@ public class ChatService {
     @Transactional(readOnly = true)
     public List<ChatResponse> getMessages(Long conversationId, String userEmail) {
         User user = authService.getUserByEmail(userEmail);
-        // Verify ownership
         conversationService.getConversationWithMessages(conversationId, user.getId());
 
         List<ChatMessage> messages = chatMessageRepository
                 .findByConversationIdOrderByCreatedAtAsc(conversationId);
 
         return messages.stream().map(msg -> {
-            ChatResponse.CodeBlock codeBlock = null;
-            if (msg.getCodeBlock() != null) {
-                codeBlock = deserializeCodeBlock(msg.getCodeBlock());
-            } else {
-                codeBlock = extractCodeBlock(msg.getContent());
-            }
+            ChatResponse.CodeBlock codeBlock = msg.getCodeBlock() != null
+                    ? deserializeCodeBlock(msg.getCodeBlock())
+                    : extractCodeBlock(msg.getContent());
 
             return ChatResponse.builder()
                     .messageId(msg.getId())
@@ -329,9 +346,6 @@ public class ChatService {
         }).toList();
     }
 
-    /**
-     * Extract the first code block from an AI response.
-     */
     private ChatResponse.CodeBlock extractCodeBlock(String text) {
         if (text == null) return null;
         Matcher matcher = CODE_BLOCK_PATTERN.matcher(text);
@@ -365,8 +379,20 @@ public class ChatService {
         return null;
     }
 
+    private record PreparedChat(
+            Conversation conversation,
+            Long userId,
+            boolean isNewConversation,
+            List<Message> aiHistory,
+            String ragContext,
+            String webContext,
+            boolean ragUsed,
+            boolean webSearchUsed,
+            List<ChatResponse.WebSource> webSources) {}
+
     /**
      * Holds stream context for SSE delivery.
      */
-    public record StreamContext(Long conversationId, Long userId, Flux<String> stream) {}
+    public record StreamContext(Long conversationId, Long userId, Flux<String> stream,
+                                boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {}
 }
