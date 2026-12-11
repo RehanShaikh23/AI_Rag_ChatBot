@@ -10,10 +10,11 @@ import { api, getToken, BASE_URL } from './client';
  * @param {string} message
  * @param {boolean} useRag
  * @param {number|null} activeDocumentId - scopes RAG to this document
+ * @param {boolean} useWebSearch
  * @returns {Promise<ChatResponse>}
  */
-export async function sendMessage(conversationId, message, useRag = true, activeDocumentId = null) {
-  return api.post('/chat', { conversationId, message, useRag, activeDocumentId });
+export async function sendMessage(conversationId, message, useRag = true, activeDocumentId = null, useWebSearch = true) {
+  return api.post('/chat', { conversationId, message, useRag, activeDocumentId, useWebSearch });
 }
 
 /**
@@ -24,12 +25,13 @@ export async function sendMessage(conversationId, message, useRag = true, active
  * @param {string} message
  * @param {boolean} useRag
  * @param {number|null} activeDocumentId - scopes RAG to this document
+ * @param {boolean} useWebSearch
  * @param {function} onToken  - called with each text token
- * @param {function} onDone   - called when stream completes, receives { conversationId }
+ * @param {function} onDone   - called when stream completes, receives { conversationId, webSearchUsed?, webSources? }
  * @param {function} onError  - called on error
  * @returns {function} abort - call to cancel the stream
  */
-export function streamMessage(conversationId, message, useRag = true, activeDocumentId = null, onToken, onDone, onError) {
+export function streamMessage(conversationId, message, useRag = true, activeDocumentId = null, useWebSearch = true, onToken, onDone, onError) {
   const controller = new AbortController();
   let doneEmitted = false;
   let accumulatedText = '';
@@ -53,7 +55,7 @@ export function streamMessage(conversationId, message, useRag = true, activeDocu
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${getToken()}`,
         },
-        body: JSON.stringify({ conversationId, message, useRag, activeDocumentId }),
+        body: JSON.stringify({ conversationId, message, useRag, activeDocumentId, useWebSearch }),
         signal: controller.signal,
       });
 

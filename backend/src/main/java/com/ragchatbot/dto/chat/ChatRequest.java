@@ -27,4 +27,10 @@ public class ChatRequest {
      * If null, the most recently uploaded document is used.
      */
     private Long activeDocumentId;
+
+    /**
+     * Whether to enable web search via TinyFish when document context
+     * is insufficient. Defaults to true.
+     */
+    private boolean useWebSearch = true;
 }

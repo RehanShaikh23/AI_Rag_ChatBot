@@ -109,13 +109,15 @@ function ChatApp() {
   const handleSendSync = useCallback(async (text) => {
     try {
       setIsTyping(true);
-      const response = await sendMessage(activeConversationId, text, true, activeDocumentId);
+      const response = await sendMessage(activeConversationId, text, true, activeDocumentId, true);
 
       const botMsg = {
         id: response.messageId || (Date.now() + Math.random()),
         type: 'bot',
         text: response.content,
         code: response.codeBlock,
+        webSources: response.webSources || null,
+        webSearchUsed: response.webSearchUsed || false,
       };
       setMessages((prev) => [...prev, botMsg]);
 
@@ -163,6 +165,7 @@ function ChatApp() {
       trimmed,
       true,
       activeDocumentId,
+      true,
       // onToken
       (token) => {
         setStreamingText((prev) => prev + token);
@@ -176,6 +179,8 @@ function ChatApp() {
           type: 'bot',
           text: finalText,
           code: codeBlock,
+          webSources: meta?.webSources || null,
+          webSearchUsed: meta?.webSearchUsed || false,
         };
         setMessages((msgs) => [...msgs, botMsg]);
         setStreamingText('');
@@ -422,7 +427,7 @@ function ChatApp() {
                   msg.type === 'user' ? (
                     <UserMessage key={msg.id} text={msg.text} />
                   ) : (
-                    <BotMessage key={msg.id} text={msg.text} code={msg.code} />
+                    <BotMessage key={msg.id} text={msg.text} code={msg.code} webSources={msg.webSources} />
                   )
                 )}
                 {isTyping && streamingText ? (

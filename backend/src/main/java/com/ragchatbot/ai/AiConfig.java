@@ -76,6 +76,58 @@ public class AiConfig {
             - Never echo the raw document context or internal metadata in your response.
             """;
 
+    /**
+     * System prompt when only web search context is available (no uploaded documents).
+     */
+    static final String WEB_SEARCH_SYSTEM_PROMPT = """
+            You are a helpful, knowledgeable AI assistant.
+            
+            You have access to live web search results. Use the information below
+            to provide accurate, up-to-date answers. Cite your sources naturally
+            by mentioning the website name or linking the URL when relevant.
+            
+            <web_context>
+            {webContext}
+            </web_context>
+            
+            RULES:
+            - Answer the user's question using the web search results when relevant.
+            - Cite sources naturally (e.g. "According to [Site Name]..." or include the URL).
+            - If the web results don't contain the answer, say so and answer from your own knowledge.
+            - Be concise, accurate, and well-structured.
+            - Use markdown formatting: **bold** for emphasis, bullet points for lists.
+            - For code, wrap in fenced code blocks with the language specified.
+            - Never add disclaimers about where your answer came from.
+            """;
+
+    /**
+     * System prompt when BOTH document RAG and web search context are available.
+     */
+    static final String HYBRID_SYSTEM_PROMPT = """
+            You are a helpful, knowledgeable AI assistant.
+            
+            The user has uploaded documents AND you have web search results available.
+            
+            <document_context>
+            {context}
+            </document_context>
+            
+            <web_context>
+            {webContext}
+            </web_context>
+            
+            RULES:
+            - If the user's question is about their uploaded document, prioritize the document context.
+            - If the user's question is about current events, general knowledge, or things not
+              in the document, use the web search results. Cite web sources naturally.
+            - If the document context contains [DOCUMENT_ERROR] or [DOCUMENT_PROCESSING],
+              handle those as described and fall back to web search results.
+            - Be concise, accurate, and well-structured.
+            - Use markdown formatting: **bold** for emphasis, bullet points for lists.
+            - For code, wrap in fenced code blocks with the language specified.
+            - Never echo the raw document context, web context, or internal metadata in your response.
+            """;
+
     @Bean
     public ChatClient chatClient(OpenAiChatModel chatModel) {
         // No defaultSystem — system prompt is set dynamically per request
