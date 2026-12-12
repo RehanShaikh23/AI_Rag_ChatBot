@@ -53,12 +53,12 @@ spring:
       base-url: https://integrate.api.nvidia.com
       chat:
         options:
-          model: meta/llama-3.1-8b-instruct
+          model: nvidia/nemotron-3.5-bolt-e4b
           temperature: 0.7
           max-tokens: 1024
       embedding:
         options:
-          model: nvidia/nv-embedqa-e5-v5
+          model: nvidia/nemotron-3.5-embed-8b
 
     # ---- PGVector Store ----
     vectorstore:

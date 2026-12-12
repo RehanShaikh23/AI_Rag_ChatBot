@@ -58,12 +58,15 @@ public class NvidiaEmbeddingModel implements EmbeddingModel {
 
         long startTime = System.currentTimeMillis();
 
-        // Build request body with input_type
+        // Build request body with input_type and configured output dimensions
         Map<String, Object> body = new HashMap<>();
         body.put("input", inputs);
         body.put("model", model);
         body.put("input_type", inputType);
         body.put("encoding_format", "float");
+        if (dims > 0) {
+            body.put("dimensions", dims);
+        }
 
         @SuppressWarnings("unchecked")
         Map<String, Object> response = restClient.post()
