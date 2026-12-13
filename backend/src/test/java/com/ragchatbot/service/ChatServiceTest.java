@@ -3,6 +3,8 @@ package com.ragchatbot.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragchatbot.ai.AiChatService;
 import com.ragchatbot.ai.RagService;
+import com.ragchatbot.dto.chat.ChatProgressEvent;
+import com.ragchatbot.dto.chat.ChatProgressEvent.Stage;
 import com.ragchatbot.dto.chat.ChatRequest;
 import com.ragchatbot.dto.chat.ChatResponse;
 import com.ragchatbot.dto.websearch.WebSearchResult;
@@ -17,8 +19,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import reactor.core.publisher.Flux;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -56,16 +62,16 @@ class ChatServiceTest {
         testUser = User.builder().id(1L).email("user@test.com").displayName("User").build();
         testConversation = Conversation.builder().id(10L).user(testUser).title("Test Chat").build();
 
-        when(authService.getUserByEmail("user@test.com")).thenReturn(testUser);
-        when(conversationService.createConversation(testUser, null)).thenReturn(testConversation);
-        when(conversationService.getConversationWithMessages(10L, 1L)).thenReturn(testConversation);
-        when(chatMessageRepository.save(any(ChatMessage.class))).thenAnswer(inv -> {
+        lenient().when(authService.getUserByEmail("user@test.com")).thenReturn(testUser);
+        lenient().when(conversationService.createConversation(testUser, null)).thenReturn(testConversation);
+        lenient().when(conversationService.getConversationWithMessages(10L, 1L)).thenReturn(testConversation);
+        lenient().when(chatMessageRepository.save(any(ChatMessage.class))).thenAnswer(inv -> {
             ChatMessage m = inv.getArgument(0);
             m.setId(99L);
             return m;
         });
-        when(chatMessageRepository.findByConversationIdOrderByCreatedAtAsc(10L)).thenReturn(List.of());
-        when(aiChatService.buildMessageHistory(anyList(), anyInt())).thenReturn(List.of());
+        lenient().when(chatMessageRepository.findByConversationIdOrderByCreatedAtAsc(10L)).thenReturn(List.of());
+        lenient().when(aiChatService.buildMessageHistory(anyList(), anyInt())).thenReturn(List.of());
     }
 
     @Test
@@ -176,5 +182,231 @@ class ChatServiceTest {
 
         assertFalse(response.isWebSearchUsed());
         verify(webSearchService, never()).searchAndFetch(anyString(), any());
+    }
+
+    @Test
+    void sendMessage_webSearchDisabled_neverTriggersTinyFish() {
+        when(documentService.getLatestDocumentId(1L)).thenReturn(null);
+        when(aiChatService.chat(eq("Latest tech news?"), anyList(), isNull(), isNull()))
+                .thenReturn("Here is a general answer.");
+
+        ChatRequest req = new ChatRequest();
+        req.setMessage("Latest tech news?");
+        req.setUseWebSearch(false);
+
+        ChatResponse response = chatService.sendMessage(req, "user@test.com");
+
+        assertFalse(response.isWebSearchUsed());
+        assertNull(response.getWebSources());
+        verify(webSearchService, never()).isAvailable();
+        verify(webSearchService, never()).searchAndFetch(anyString(), any());
+        verify(aiChatService, never()).needsWebSearch(anyString(), anyString());
+    }
+
+    @Test
+    void streamChatWithProgress_normalChat_emitsNormalStagesAndNeverTriggersTinyFish() {
+        when(documentService.getLatestDocumentId(1L)).thenReturn(null);
+        when(aiChatService.streamChat(eq("Explain REST APIs"), anyList(), isNull(), isNull()))
+                .thenReturn(Flux.just("REST ", "uses HTTP."));
+
+        ChatRequest req = new ChatRequest();
+        req.setMessage("Explain REST APIs");
+        req.setUseWebSearch(false);
+
+        List<ChatProgressEvent> progressEvents = new ArrayList<>();
+        StringBuilder tokens = new StringBuilder();
+        AtomicBoolean completed = new AtomicBoolean(false);
+        AtomicBoolean webUsed = new AtomicBoolean(true);
+
+        chatService.streamChatWithProgress(req, "user@test.com", new ChatService.ChatStreamListener() {
+            @Override
+            public void onProgress(ChatProgressEvent event) {
+                progressEvents.add(event);
+            }
+
+            @Override
+            public void onToken(String token) {
+                tokens.append(token);
+            }
+
+            @Override
+            public void onComplete(Long conversationId, boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {
+                completed.set(true);
+                webUsed.set(webSearchUsed);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                fail("Unexpected error: " + error.getMessage());
+            }
+        }, new ChatService.CancelToken());
+
+        assertTrue(completed.get());
+        assertFalse(webUsed.get());
+        assertEquals("REST uses HTTP.", tokens.toString());
+        assertEquals(List.of(
+                Stage.UNDERSTANDING_QUERY,
+                Stage.PREPARING_RESPONSE,
+                Stage.GENERATING_ANSWER,
+                Stage.FINALIZING_RESPONSE
+        ), progressEvents.stream().map(ChatProgressEvent::getStage).toList());
+        assertTrue(progressEvents.stream().noneMatch(ChatProgressEvent::isWebResearchRunning));
+        verify(webSearchService, never()).searchAndFetchDetailed(anyString(), any(), any(), any());
+        verify(webSearchService, never()).searchAndFetch(anyString(), any());
+    }
+
+    @Test
+    void streamChatWithProgress_webSearchEnabled_emitsResearchStagesAndSources() {
+        when(documentService.getLatestDocumentId(1L)).thenReturn(null);
+        when(webSearchService.isAvailable()).thenReturn(true);
+
+        List<WebSearchResult> webResults = List.of(
+                WebSearchResult.builder()
+                        .title("Spring Boot 3.4")
+                        .url("https://spring.io/blog/spring-boot-3-4")
+                        .siteName("spring.io")
+                        .content("Release details")
+                        .build()
+        );
+        when(webSearchService.searchAndFetchDetailed(
+                eq("Spring Boot 3.4 features"), anyString(), any(), any()))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    var consumer = (java.util.function.Consumer<WebSearchService.SearchProgressUpdate>) inv.getArgument(3);
+                    consumer.accept(new WebSearchService.SearchProgressUpdate(
+                            WebSearchService.SearchPhase.SEARCHING, 0, 0, 0));
+                    consumer.accept(new WebSearchService.SearchProgressUpdate(
+                            WebSearchService.SearchPhase.COLLECTING, 1, 1, 0));
+                    consumer.accept(new WebSearchService.SearchProgressUpdate(
+                            WebSearchService.SearchPhase.REVIEWING, 1, 1, 0));
+                    return new WebSearchService.WebSearchOutcome(
+                            webResults, WebSearchService.SearchStatus.SUCCESS, 1, 1, 0);
+                });
+        when(webSearchService.buildWebContext(webResults)).thenReturn("[Web Source 1: Spring Boot 3.4]");
+        when(aiChatService.streamChat(eq("Spring Boot 3.4 features"), anyList(), isNull(), anyString()))
+                .thenReturn(Flux.just("Spring Boot 3.4 adds structured logging."));
+
+        ChatRequest req = new ChatRequest();
+        req.setMessage("Spring Boot 3.4 features");
+        req.setUseWebSearch(true);
+
+        List<ChatProgressEvent> progressEvents = new ArrayList<>();
+        AtomicReference<List<ChatResponse.WebSource>> sourcesRef = new AtomicReference<>();
+        AtomicBoolean webUsed = new AtomicBoolean(false);
+
+        chatService.streamChatWithProgress(req, "user@test.com", new ChatService.ChatStreamListener() {
+            @Override
+            public void onProgress(ChatProgressEvent event) {
+                progressEvents.add(event);
+            }
+
+            @Override
+            public void onToken(String token) {}
+
+            @Override
+            public void onComplete(Long conversationId, boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {
+                webUsed.set(webSearchUsed);
+                sourcesRef.set(webSources);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                fail("Unexpected error: " + error.getMessage());
+            }
+        }, new ChatService.CancelToken());
+
+        assertTrue(webUsed.get());
+        assertNotNull(sourcesRef.get());
+        assertEquals(1, sourcesRef.get().size());
+        assertEquals("https://spring.io/blog/spring-boot-3-4", sourcesRef.get().get(0).getUrl());
+        assertEquals(List.of(
+                Stage.UNDERSTANDING_QUERY,
+                Stage.STARTING_RESEARCH,
+                Stage.SEARCHING_WEBSITES,
+                Stage.COLLECTING_INFORMATION,
+                Stage.REVIEWING_SOURCES,
+                Stage.PREPARING_FINAL_ANSWER,
+                Stage.GENERATING_ANSWER,
+                Stage.FINALIZING_RESPONSE
+        ), progressEvents.stream().map(ChatProgressEvent::getStage).toList());
+        assertEquals(1, progressEvents.stream()
+                .filter(e -> e.getStage() == Stage.REVIEWING_SOURCES)
+                .findFirst().orElseThrow().getSourcesCount());
+    }
+
+    @Test
+    void streamChatWithProgress_whenWebSearchEmpty_doesNotFabricateSources() {
+        when(documentService.getLatestDocumentId(1L)).thenReturn(null);
+        when(webSearchService.isAvailable()).thenReturn(true);
+        when(webSearchService.searchAndFetchDetailed(eq("rare query"), anyString(), any(), any()))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    var consumer = (java.util.function.Consumer<WebSearchService.SearchProgressUpdate>) inv.getArgument(3);
+                    consumer.accept(new WebSearchService.SearchProgressUpdate(
+                            WebSearchService.SearchPhase.SEARCHING, 0, 0, 0));
+                    return WebSearchService.WebSearchOutcome.empty();
+                });
+        when(webSearchService.buildWebContext(List.of())).thenReturn(null);
+        when(aiChatService.streamChat(eq("rare query"), anyList(), isNull(), isNull()))
+                .thenReturn(Flux.just("Fallback answer."));
+
+        ChatRequest req = new ChatRequest();
+        req.setMessage("rare query");
+        req.setUseWebSearch(true);
+
+        List<ChatProgressEvent> progressEvents = new ArrayList<>();
+        AtomicBoolean webUsed = new AtomicBoolean(true);
+
+        chatService.streamChatWithProgress(req, "user@test.com", new ChatService.ChatStreamListener() {
+            @Override
+            public void onProgress(ChatProgressEvent event) {
+                progressEvents.add(event);
+            }
+
+            @Override
+            public void onToken(String token) {}
+
+            @Override
+            public void onComplete(Long conversationId, boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {
+                webUsed.set(webSearchUsed);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                fail("Unexpected error: " + error.getMessage());
+            }
+        }, new ChatService.CancelToken());
+
+        assertFalse(webUsed.get());
+        List<Stage> stages = progressEvents.stream().map(ChatProgressEvent::getStage).toList();
+        assertFalse(stages.contains(Stage.COLLECTING_INFORMATION));
+        assertFalse(stages.contains(Stage.REVIEWING_SOURCES));
+        assertEquals(0, progressEvents.stream()
+                .filter(e -> e.getStage() == Stage.PREPARING_FINAL_ANSWER)
+                .findFirst().orElseThrow().getSourcesCount());
+    }
+
+    @Test
+    void streamChatWithProgress_cancelledEarly_doesNotCallAiOrSaveAssistantMessage() {
+        ChatService.CancelToken cancelToken = new ChatService.CancelToken();
+        cancelToken.cancel();
+
+        ChatRequest req = new ChatRequest();
+        req.setMessage("Cancelled question");
+        req.setUseWebSearch(false);
+
+        AtomicBoolean completed = new AtomicBoolean(false);
+        chatService.streamChatWithProgress(req, "user@test.com", new ChatService.ChatStreamListener() {
+            @Override public void onProgress(ChatProgressEvent event) {}
+            @Override public void onToken(String token) {}
+            @Override public void onComplete(Long conversationId, boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {
+                completed.set(true);
+            }
+            @Override public void onError(Throwable error) {}
+        }, cancelToken);
+
+        assertFalse(completed.get());
+        verify(aiChatService, never()).streamChat(anyString(), anyList(), any(), any());
+        verify(chatMessageRepository, never()).save(any());
     }
 }

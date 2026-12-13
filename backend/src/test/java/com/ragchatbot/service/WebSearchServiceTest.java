@@ -16,6 +16,8 @@ import reactor.core.publisher.Mono;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -195,5 +197,148 @@ class WebSearchServiceTest {
     void buildWebContext_withEmptyList_returnsNull() {
         String context = disabledService.buildWebContext(List.of());
         assertNull(context);
+    }
+
+    @Test
+    void searchAndFetchDetailed_encodesSpecialCharactersAndEmitsConfirmedPhases() {
+        TinyFishConfig config = new TinyFishConfig();
+        config.setEnabled(true);
+        config.setApiKey("sk-secret-key-should-never-leak");
+        config.setSearchUrl("https://api.search.tinyfish.ai");
+        config.setFetchUrl("https://api.fetch.tinyfish.ai");
+
+        ExchangeFunction mockExchange = req -> {
+            if ("api.search.tinyfish.ai".equals(req.url().getHost())) {
+                String json = """
+                        {
+                          "results": [
+                            {
+                              "position": 1,
+                              "site_name": "react.dev",
+                              "title": "useEffect",
+                              "snippet": "useEffect reference",
+                              "url": "https://react.dev/reference/react/useEffect"
+                            }
+                          ]
+                        }
+                        """;
+                return Mono.just(ClientResponse.create(HttpStatus.OK)
+                        .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                        .body(json)
+                        .build());
+            }
+            String json = """
+                    {
+                      "results": [
+                        {
+                          "url": "https://react.dev/reference/react/useEffect",
+                          "text": "useEffect Hook documentation"
+                        }
+                      ]
+                    }
+                    """;
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .body(json)
+                    .build());
+        };
+
+        WebClient mockClient = WebClient.builder().exchangeFunction(mockExchange).build();
+        WebSearchService service = new WebSearchService(config, mockClient);
+
+        List<WebSearchService.SearchPhase> phases = new ArrayList<>();
+        WebSearchService.WebSearchOutcome outcome = service.searchAndFetchDetailed(
+                "React useEffect(() => {}, []) & C++",
+                "answer question",
+                () -> false,
+                update -> phases.add(update.phase())
+        );
+
+        assertEquals(WebSearchService.SearchStatus.SUCCESS, outcome.status());
+        assertEquals(1, outcome.discoveredCount());
+        assertEquals(1, outcome.fetchedCount());
+        assertEquals(0, outcome.failedFetchCount());
+        assertEquals(List.of(
+                WebSearchService.SearchPhase.SEARCHING,
+                WebSearchService.SearchPhase.COLLECTING,
+                WebSearchService.SearchPhase.REVIEWING
+        ), phases);
+    }
+
+    @Test
+    void searchAndFetchDetailed_whenEmptyResults_doesNotEmitCollectingOrReviewing() {
+        TinyFishConfig config = new TinyFishConfig();
+        config.setEnabled(true);
+        config.setApiKey("sk-test");
+        config.setSearchUrl("https://api.search.tinyfish.ai");
+        config.setFetchUrl("https://api.fetch.tinyfish.ai");
+
+        ExchangeFunction mockExchange = req -> Mono.just(ClientResponse.create(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .body("{\"results\": []}")
+                .build());
+
+        WebSearchService service = new WebSearchService(
+                config, WebClient.builder().exchangeFunction(mockExchange).build());
+
+        List<WebSearchService.SearchPhase> phases = new ArrayList<>();
+        WebSearchService.WebSearchOutcome outcome = service.searchAndFetchDetailed(
+                "obscure nonexistent query",
+                null,
+                () -> false,
+                update -> phases.add(update.phase())
+        );
+
+        assertEquals(WebSearchService.SearchStatus.EMPTY, outcome.status());
+        assertTrue(outcome.results().isEmpty());
+        assertEquals(List.of(WebSearchService.SearchPhase.SEARCHING), phases);
+    }
+
+    @Test
+    void searchAndFetchDetailed_whenSearchTimesOut_returnsTimedOutStatus() {
+        TinyFishConfig config = new TinyFishConfig();
+        config.setEnabled(true);
+        config.setApiKey("sk-test");
+        config.setSearchUrl("https://api.search.tinyfish.ai");
+        config.setFetchUrl("https://api.fetch.tinyfish.ai");
+
+        ExchangeFunction mockExchange = req -> Mono.error(new TimeoutException("tinyfish timeout"));
+        WebSearchService service = new WebSearchService(
+                config, WebClient.builder().exchangeFunction(mockExchange).build());
+
+        WebSearchService.WebSearchOutcome outcome = service.searchAndFetchDetailed(
+                "timeout test", null, () -> false, null);
+
+        assertEquals(WebSearchService.SearchStatus.TIMED_OUT, outcome.status());
+        assertTrue(outcome.results().isEmpty());
+    }
+
+    @Test
+    void searchAndFetchDetailed_whenCancelledAfterSearch_skipsTinyFetch() {
+        TinyFishConfig config = new TinyFishConfig();
+        config.setEnabled(true);
+        config.setApiKey("sk-test");
+        config.setSearchUrl("https://api.search.tinyfish.ai");
+        config.setFetchUrl("https://api.fetch.tinyfish.ai");
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<ClientRequest> recordedRequests = new ArrayList<>();
+        ExchangeFunction mockExchange = req -> {
+            recordedRequests.add(req);
+            cancelled.set(true); // Simulate user cancelling during TinySearch
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .body("{\"results\":[{\"title\":\"T\",\"url\":\"https://example.com\"}]}")
+                    .build());
+        };
+
+        WebSearchService service = new WebSearchService(
+                config, WebClient.builder().exchangeFunction(mockExchange).build());
+
+        WebSearchService.WebSearchOutcome outcome = service.searchAndFetchDetailed(
+                "cancel test", null, cancelled::get, null);
+
+        assertEquals(WebSearchService.SearchStatus.CANCELLED, outcome.status());
+        assertEquals(1, recordedRequests.size()); // TinyFetch was never called
     }
 }
