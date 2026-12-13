@@ -60,10 +60,11 @@ public class AiChatService {
                     .call()
                     .content();
 
+            String cleaned = ThinkingTagFilter.strip(response);
             long elapsed = System.currentTimeMillis() - startTime;
             log.info("⚡ AI response time: {}ms — length: {}", elapsed,
-                    response != null ? response.length() : 0);
-            return response;
+                    cleaned != null ? cleaned.length() : 0);
+            return cleaned;
         } catch (Exception e) {
             log.error("AI chat error: {}", e.getMessage(), e);
             throw new RuntimeException("Failed to get AI response: " + e.getMessage(), e);
@@ -99,18 +100,19 @@ public class AiChatService {
             long startTime = System.currentTimeMillis();
             java.util.concurrent.atomic.AtomicBoolean firstToken =
                     new java.util.concurrent.atomic.AtomicBoolean(true);
-            return chatClient.prompt()
-                    .system(systemPrompt)
-                    .messages(conversationHistory)
-                    .user(prompt)
-                    .stream()
-                    .content()
-                    .doOnNext(token -> {
-                        if (firstToken.compareAndSet(true, false)) {
-                            long ttft = System.currentTimeMillis() - startTime;
-                            log.info("⚡ Stream time-to-first-token: {}ms", ttft);
-                        }
-                    });
+            return ThinkingTagFilter.filterStream(
+                    chatClient.prompt()
+                            .system(systemPrompt)
+                            .messages(conversationHistory)
+                            .user(prompt)
+                            .stream()
+                            .content()
+                            .doOnNext(token -> {
+                                if (firstToken.compareAndSet(true, false)) {
+                                    long ttft = System.currentTimeMillis() - startTime;
+                                    log.info("⚡ Stream time-to-first-token: {}ms", ttft);
+                                }
+                            }));
         } catch (Exception e) {
             log.error("AI stream error: {}", e.getMessage(), e);
             return Flux.error(new RuntimeException(

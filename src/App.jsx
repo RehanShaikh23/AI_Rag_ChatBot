@@ -6,8 +6,9 @@ import AuthModal from './components/AuthModal';
 import Sidebar from './components/Sidebar';
 import MobileTopBar from './components/MobileTopBar';
 import ChatInput from './components/ChatInput';
+import ChatProgress from './components/ChatProgress';
 import StarterCards from './components/StarterCards';
-import { UserMessage, BotMessage, TypingIndicator, StreamingBotMessage } from './components/ChatMessage';
+import { UserMessage, BotMessage, StreamingBotMessage } from './components/ChatMessage';
 import { sendMessage, streamMessage, getMessages } from './api/chat';
 import { getConversations, deleteConversation } from './api/conversations';
 import { uploadDocument, getDocumentStatus } from './api/documents';
@@ -51,11 +52,13 @@ function ChatApp() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeNav, setActiveNav] = useState('new-chat');
   const [inputValue, setInputValue] = useState('');
-  const [messages, setMessages] = useState([]); // { id, type, text, code?, streaming? }
+  const [messages, setMessages] = useState([]);
   const [isTyping, setIsTyping] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [streamingText, setStreamingText] = useState('');
+  const [progressState, setProgressState] = useState(null);
+  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [greeting] = useState(getGreeting);
   const [uploadedFiles, setUploadedFiles] = useState([]);
   const [uploadingFile, setUploadingFile] = useState(null);
@@ -63,13 +66,8 @@ function ChatApp() {
 
   const threadRef = useRef(null);
   const abortStreamRef = useRef(null);
-
-  // ---- Load conversations on auth ----
-  useEffect(() => {
-    if (isAuthenticated) {
-      loadConversations();
-    }
-  }, [isAuthenticated]);
+  const isSubmittingRef = useRef(false);
+  const streamingTextRef = useRef('');
 
   const loadConversations = useCallback(async () => {
     try {
@@ -79,6 +77,24 @@ function ChatApp() {
       console.error('Failed to load conversations:', err);
     }
   }, []);
+
+  // ---- Load conversations on auth ----
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    getConversations()
+      .then((data) => {
+        if (!cancelled) {
+          setConversations(data.content || []);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load conversations:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
 
   // ---- Scroll to bottom ----
   const scrollToBottom = useCallback(() => {
@@ -94,7 +110,7 @@ function ChatApp() {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages, isTyping, streamingText, scrollToBottom]);
+  }, [messages, isTyping, streamingText, progressState, scrollToBottom]);
 
   // ---- Keyboard: Escape closes sidebar ----
   useEffect(() => {
@@ -105,11 +121,44 @@ function ChatApp() {
     return () => document.removeEventListener('keydown', handleEsc);
   }, []);
 
-  // ---- Synchronous send (also used as fallback when streaming fails) ----
-  const handleSendSync = useCallback(async (text) => {
+  // ---- Abort any active stream cleanly on unmount ----
+  useEffect(() => {
+    return () => {
+      if (abortStreamRef.current) {
+        abortStreamRef.current();
+        abortStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  const refreshConversationsWithRetry = useCallback(() => {
+    loadConversations();
+    setTimeout(() => loadConversations(), 2000);
+    setTimeout(() => loadConversations(), 5000);
+  }, [loadConversations]);
+
+  // ---- Synchronous send (used only when /stream endpoint itself is unavailable 404/405) ----
+  const handleSendSync = useCallback(async (text, useWebSearch) => {
     try {
+      isSubmittingRef.current = true;
       setIsTyping(true);
-      const response = await sendMessage(activeConversationId, text, true, activeDocumentId, true);
+      setProgressState({
+        stage: useWebSearch ? 'STARTING_RESEARCH' : 'PREPARING_RESPONSE',
+        label: useWebSearch ? 'Searching the web and preparing answer' : 'Preparing a response',
+        webResearchRunning: Boolean(useWebSearch),
+        completedActions: [],
+        approach: useWebSearch
+          ? 'Researching live web sources and generating your response'
+          : 'Generating your response',
+      });
+
+      const response = await sendMessage(
+        activeConversationId,
+        text,
+        true,
+        activeDocumentId,
+        useWebSearch
+      );
 
       const botMsg = {
         id: response.messageId || (Date.now() + Math.random()),
@@ -125,26 +174,58 @@ function ChatApp() {
         setActiveConversationId(response.conversationId);
       }
 
-      loadConversations();
-      setTimeout(() => loadConversations(), 2000);
-      setTimeout(() => loadConversations(), 5000);
+      refreshConversationsWithRetry();
     } catch (err) {
       console.error('Chat error:', err);
       const errorMsg = {
         id: Date.now() + Math.random(),
         type: 'bot',
         text: `Sorry, I encountered an error: ${err.message}. Please try again.`,
+        isError: true,
       };
       setMessages((prev) => [...prev, errorMsg]);
     } finally {
+      isSubmittingRef.current = false;
+      setProgressState(null);
       setIsTyping(false);
     }
-  }, [activeConversationId, activeDocumentId, loadConversations]);
+  }, [activeConversationId, activeDocumentId, refreshConversationsWithRetry]);
 
-  // ---- Send message (streaming, with sync fallback) ----
+  // ---- Stop active generation ----
+  const handleStopGenerating = useCallback(() => {
+    if (abortStreamRef.current) {
+      abortStreamRef.current();
+      abortStreamRef.current = null;
+    }
+
+    const partial = streamingTextRef.current;
+    streamingTextRef.current = '';
+    setStreamingText('');
+    setProgressState(null);
+    setIsTyping(false);
+    isSubmittingRef.current = false;
+
+    if (partial && partial.trim()) {
+      setMessages((msgs) => [
+        ...msgs,
+        {
+          id: Date.now() + 1,
+          type: 'bot',
+          text: partial,
+          code: extractCodeBlock(partial),
+          interrupted: true,
+        },
+      ]);
+    }
+  }, []);
+
+  // ---- Send message (streaming with real-time progress) ----
   const handleSendMessage = useCallback(async (text) => {
     const trimmed = text?.trim();
-    if (!trimmed || isTyping) return;
+    if (!trimmed || isTyping || isSubmittingRef.current) return;
+
+    isSubmittingRef.current = true;
+    const useWebSearchForRequest = webSearchEnabled;
 
     // Switch to chat view
     if (view !== 'active-chat') {
@@ -157,73 +238,112 @@ function ChatApp() {
     setMessages((prev) => [...prev, userMsg]);
     setInputValue('');
     setIsTyping(true);
+    streamingTextRef.current = '';
     setStreamingText('');
+    setProgressState({
+      stage: 'UNDERSTANDING_QUERY',
+      label: useWebSearchForRequest
+        ? 'Understanding your search query'
+        : 'Understanding your question',
+      webResearchRunning: false,
+      completedActions: [],
+      approach: useWebSearchForRequest
+        ? 'Reviewing your query and preparing web research'
+        : 'Reviewing your question and conversation context',
+    });
 
-    // Start streaming response
     const abort = streamMessage(
       activeConversationId,
       trimmed,
       true,
       activeDocumentId,
-      true,
-      // onToken
-      (token) => {
-        setStreamingText((prev) => prev + token);
-      },
-      // onDone — append final AI message to state immediately
-      (meta) => {
-        const finalText = meta?.accumulatedText || '';
-        const codeBlock = extractCodeBlock(finalText);
-        const botMsg = {
-          id: Date.now() + 1,
-          type: 'bot',
-          text: finalText,
-          code: codeBlock,
-          webSources: meta?.webSources || null,
-          webSearchUsed: meta?.webSearchUsed || false,
-        };
-        setMessages((msgs) => [...msgs, botMsg]);
-        setStreamingText('');
-        setIsTyping(false);
-
-        // Update conversation ID
-        if (meta?.conversationId) {
-          setActiveConversationId(meta.conversationId);
-        }
-
-        // Refresh sidebar conversations.
-        // Auto-generated titles are @Async on the backend, so retry a few times
-        // to catch late title updates (especially on slow hosting like Render free tier).
-        loadConversations();
-        setTimeout(() => loadConversations(), 2000);
-        setTimeout(() => loadConversations(), 5000);
-      },
-      // onError — fall back to synchronous request
-      (err) => {
-        console.error('Stream error, falling back to sync:', err);
-        setIsTyping(false);
-        setStreamingText('');
-
-        // Call sync fallback safely
-        try {
-          handleSendSync(trimmed);
-        } catch (syncErr) {
-          console.error('Sync fallback also failed:', syncErr);
-          setIsTyping(false);
-          setMessages((prev) => [...prev, {
-            id: Date.now() + Math.random(),
+      useWebSearchForRequest,
+      {
+        onProgress: (event) => {
+          setProgressState(event);
+        },
+        onToken: (token) => {
+          streamingTextRef.current += token;
+          setStreamingText(streamingTextRef.current);
+        },
+        onDone: (meta) => {
+          abortStreamRef.current = null;
+          const finalText = meta?.accumulatedText || streamingTextRef.current || '';
+          const codeBlock = extractCodeBlock(finalText);
+          const botMsg = {
+            id: Date.now() + 1,
             type: 'bot',
-            text: 'Sorry, something went wrong. Please try again.',
-          }]);
-        }
+            text: finalText,
+            code: codeBlock,
+            webSources: meta?.webSources || null,
+            webSearchUsed: meta?.webSearchUsed || false,
+            interrupted: Boolean(meta?.interrupted),
+          };
+          setMessages((msgs) => [...msgs, botMsg]);
+          streamingTextRef.current = '';
+          setStreamingText('');
+          setProgressState(null);
+          setIsTyping(false);
+          isSubmittingRef.current = false;
+
+          if (meta?.conversationId) {
+            setActiveConversationId(meta.conversationId);
+          }
+
+          refreshConversationsWithRetry();
+        },
+        onError: (err) => {
+          abortStreamRef.current = null;
+          streamingTextRef.current = '';
+          setStreamingText('');
+          setProgressState(null);
+          setIsTyping(false);
+          isSubmittingRef.current = false;
+
+          // Only fall back to synchronous endpoint if streaming route is absent (404/405)
+          // and no stream data has been received yet — prevents duplicate API / TinyFish calls.
+          if (!err?.noRetry && !err?.hasStreamStarted && (err?.status === 404 || err?.status === 405)) {
+            handleSendSync(trimmed, useWebSearchForRequest);
+            return;
+          }
+
+          console.error('Stream error:', err);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now() + Math.random(),
+              type: 'bot',
+              text: err?.message || 'Sorry, something went wrong while generating the response. Please try again.',
+              isError: true,
+            },
+          ]);
+        },
       }
     );
 
     abortStreamRef.current = abort;
-  }, [isTyping, view, activeConversationId, activeDocumentId, loadConversations, handleSendSync]);
+  }, [
+    isTyping,
+    webSearchEnabled,
+    view,
+    activeConversationId,
+    activeDocumentId,
+    refreshConversationsWithRetry,
+    handleSendSync,
+  ]);
 
   // ---- Load a conversation from sidebar ----
   const loadConversation = useCallback(async (convId) => {
+    if (abortStreamRef.current) {
+      abortStreamRef.current();
+      abortStreamRef.current = null;
+    }
+    isSubmittingRef.current = false;
+    streamingTextRef.current = '';
+    setStreamingText('');
+    setProgressState(null);
+    setIsTyping(false);
+
     try {
       const chatMessages = await getMessages(convId);
       const mapped = chatMessages.map((msg) => ({
@@ -231,6 +351,7 @@ function ChatApp() {
         type: msg.role === 'USER' ? 'user' : 'bot',
         text: msg.content,
         code: msg.codeBlock,
+        webSources: msg.webSources || null,
       }));
       setMessages(mapped);
       setActiveConversationId(convId);
@@ -247,15 +368,22 @@ function ChatApp() {
     handleSendMessage(inputValue);
   }, [inputValue, handleSendMessage]);
 
+  const handleToggleWebSearch = useCallback(() => {
+    setWebSearchEnabled((prev) => !prev);
+  }, []);
+
   const handleNewChat = useCallback(() => {
     if (abortStreamRef.current) {
       abortStreamRef.current();
       abortStreamRef.current = null;
     }
+    isSubmittingRef.current = false;
+    streamingTextRef.current = '';
     setMessages([]);
     setInputValue('');
     setIsTyping(false);
     setStreamingText('');
+    setProgressState(null);
     setActiveConversationId(null);
     setActiveDocumentId(null);
     setUploadedFiles([]);
@@ -289,24 +417,21 @@ function ChatApp() {
     try {
       setUploadingFile(file.name);
       const result = await uploadDocument(file);
-      // Track the newly uploaded document as the active one for RAG queries
       const docId = result?.id || result?.data?.id || null;
       const newFile = {
         name: file.name,
         size: file.size,
         time: Date.now(),
         id: docId,
-        status: 'PROCESSING', // Start as processing (async backend task)
+        status: 'PROCESSING',
         errorMessage: null,
       };
       if (docId) {
         setActiveDocumentId(docId);
-        console.log('Active document set to:', docId);
       }
       setUploadedFiles((prev) => [...prev, newFile]);
       setUploadingFile(null);
 
-      // Poll for processing status until COMPLETED or FAILED
       if (docId) {
         const pollInterval = setInterval(async () => {
           try {
@@ -322,18 +447,12 @@ function ChatApp() {
                     : f
                 )
               );
-              if (docStatus.status === 'FAILED') {
-                console.error('Document processing failed:', docStatus.errorMessage);
-              } else {
-                console.log('Document processing completed:', docId);
-              }
             }
           } catch (err) {
             console.error('Status poll failed:', err);
           }
         }, 2000);
 
-        // Safety: stop polling after 2 minutes
         setTimeout(() => clearInterval(pollInterval), 120000);
       }
     } catch (err) {
@@ -375,8 +494,12 @@ function ChatApp() {
                 value={inputValue}
                 onChange={setInputValue}
                 onSend={handleSend}
+                onStop={handleStopGenerating}
                 onFileUpload={handleFileUpload}
                 disabled={isTyping}
+                isGenerating={isTyping}
+                webSearchEnabled={webSearchEnabled}
+                onToggleWebSearch={handleToggleWebSearch}
                 placeholder="How can I help you today?"
               />
 
@@ -427,14 +550,28 @@ function ChatApp() {
                   msg.type === 'user' ? (
                     <UserMessage key={msg.id} text={msg.text} />
                   ) : (
-                    <BotMessage key={msg.id} text={msg.text} code={msg.code} webSources={msg.webSources} />
+                    <BotMessage
+                      key={msg.id}
+                      text={msg.text}
+                      code={msg.code}
+                      webSources={msg.webSources}
+                      interrupted={msg.interrupted}
+                      isError={msg.isError}
+                    />
                   )
                 )}
-                {isTyping && streamingText ? (
+
+                {isTyping && (
+                  <ChatProgress
+                    progress={progressState}
+                    webSearchEnabled={webSearchEnabled}
+                    isStreamingTokens={Boolean(streamingText)}
+                  />
+                )}
+
+                {isTyping && streamingText && (
                   <StreamingBotMessage text={streamingText} />
-                ) : isTyping ? (
-                  <TypingIndicator />
-                ) : null}
+                )}
               </div>
             </div>
 
@@ -484,8 +621,12 @@ function ChatApp() {
               value={inputValue}
               onChange={setInputValue}
               onSend={handleSend}
+              onStop={handleStopGenerating}
               onFileUpload={handleFileUpload}
               disabled={isTyping}
+              isGenerating={isTyping}
+              webSearchEnabled={webSearchEnabled}
+              onToggleWebSearch={handleToggleWebSearch}
               placeholder="Reply to AI ChatBot..."
             />
           </section>

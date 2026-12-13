@@ -1,6 +1,7 @@
 package com.ragchatbot.dto.chat;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import lombok.*;
 
@@ -11,6 +12,7 @@ public class ChatRequest {
     /**
      * If null, a new conversation is auto-created.
      */
+    @Positive(message = "Conversation ID must be positive")
     private Long conversationId;
 
     @NotBlank(message = "Message cannot be empty")
@@ -26,6 +28,7 @@ public class ChatRequest {
      * If set, scopes the RAG search to this specific document only.
      * If null, the most recently uploaded document is used.
      */
+    @Positive(message = "Active document ID must be positive")
     private Long activeDocumentId;
 
     /**

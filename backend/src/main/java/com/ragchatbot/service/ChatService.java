@@ -4,6 +4,9 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragchatbot.ai.AiChatService;
 import com.ragchatbot.ai.RagService;
+import com.ragchatbot.ai.ThinkingTagFilter;
+import com.ragchatbot.dto.chat.ChatProgressEvent;
+import com.ragchatbot.dto.chat.ChatProgressEvent.Stage;
 import com.ragchatbot.dto.chat.ChatRequest;
 import com.ragchatbot.dto.chat.ChatResponse;
 import com.ragchatbot.dto.websearch.WebSearchResult;
@@ -19,19 +22,23 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Orchestrates the full chat flow:
- * save user message → RAG lookup → web search (if needed) → AI call → save response → return.
+ * save user message → RAG lookup → web search (when enabled/needed) → AI call → save response → return.
  */
 @Service
 @Slf4j
@@ -136,15 +143,24 @@ public class ChatService {
         return ragService.searchRelevantContext(message, userId, documentId);
     }
 
+    private boolean isValidDocContext(String ragContext) {
+        return ragContext != null && !ragContext.isBlank()
+                && !ragContext.startsWith("[DOCUMENT_ERROR]")
+                && !ragContext.startsWith("[DOCUMENT_PROCESSING]");
+    }
+
     /**
      * Perform web search if enabled, available, and either document RAG context
      * is missing/incomplete or the AI hybrid router determines web info is needed.
      */
     private List<WebSearchResult> fetchWebSearchResults(
             String message, String ragContext, boolean useWebSearch) {
-        if (!useWebSearch || !webSearchService.isAvailable()) {
-            log.debug("Web search skipped (useWebSearch={}, available={})",
-                    useWebSearch, webSearchService.isAvailable());
+        if (!useWebSearch) {
+            log.debug("Web search disabled for request — skipping TinyFish");
+            return List.of();
+        }
+        if (!webSearchService.isAvailable()) {
+            log.debug("TinyFish is unavailable — skipping web search");
             return List.of();
         }
 
@@ -153,11 +169,7 @@ public class ChatService {
             return List.of();
         }
 
-        boolean hasValidDocContext = ragContext != null && !ragContext.isBlank()
-                && !ragContext.startsWith("[DOCUMENT_ERROR]")
-                && !ragContext.startsWith("[DOCUMENT_PROCESSING]");
-
-        if (hasValidDocContext && !aiChatService.needsWebSearch(message, ragContext)) {
+        if (isValidDocContext(ragContext) && !aiChatService.needsWebSearch(message, ragContext)) {
             log.debug("Document RAG context covers query — skipping web search");
             return List.of();
         }
@@ -174,9 +186,9 @@ public class ChatService {
     }
 
     /**
-     * Shared context preparation for both synchronous and streaming chat flows.
+     * Load/create conversation, save user message, and retrieve history + RAG context concurrently.
      */
-    private PreparedChat prepareChat(ChatRequest request, String userEmail) {
+    private BaseChatContext prepareBaseContext(ChatRequest request, String userEmail) {
         User user = authService.getUserByEmail(userEmail);
 
         Conversation conversation;
@@ -216,28 +228,42 @@ public class ChatService {
         String ragContext = ragFuture.join();
         boolean ragUsed = ragContext != null;
 
-        List<WebSearchResult> webResults = fetchWebSearchResults(
-                request.getMessage(), ragContext, request.isUseWebSearch());
-        String webContext = webSearchService.buildWebContext(webResults);
-        boolean webSearchUsed = webContext != null;
-
         List<ChatMessage> contextHistory = historyEntities.size() > 1
                 ? historyEntities.subList(0, historyEntities.size() - 1)
                 : List.of();
         List<Message> aiHistory = aiChatService.buildMessageHistory(contextHistory, MAX_CONTEXT_MESSAGES);
 
-        List<ChatResponse.WebSource> webSources = webSearchUsed
-                ? webResults.stream()
-                        .map(r -> ChatResponse.WebSource.builder()
-                                .title(r.getTitle())
-                                .url(r.getUrl())
-                                .siteName(r.getSiteName())
-                                .build())
-                        .toList()
-                : null;
+        return new BaseChatContext(conversation, user.getId(), isNewConversation,
+                historyEntities.size(), aiHistory, ragContext, ragUsed);
+    }
 
-        return new PreparedChat(conversation, user.getId(), isNewConversation,
-                aiHistory, ragContext, webContext, ragUsed, webSearchUsed, webSources);
+    private List<ChatResponse.WebSource> mapWebSources(List<WebSearchResult> webResults) {
+        if (webResults == null || webResults.isEmpty()) {
+            return null;
+        }
+        return webResults.stream()
+                .map(r -> ChatResponse.WebSource.builder()
+                        .title(r.getTitle())
+                        .url(r.getUrl())
+                        .siteName(r.getSiteName())
+                        .build())
+                .toList();
+    }
+
+    /**
+     * Shared context preparation for synchronous chat flow.
+     */
+    private PreparedChat prepareChat(ChatRequest request, String userEmail) {
+        BaseChatContext base = prepareBaseContext(request, userEmail);
+
+        List<WebSearchResult> webResults = fetchWebSearchResults(
+                request.getMessage(), base.ragContext(), request.isUseWebSearch());
+        String webContext = webSearchService.buildWebContext(webResults);
+        boolean webSearchUsed = webContext != null;
+        List<ChatResponse.WebSource> webSources = webSearchUsed ? mapWebSources(webResults) : null;
+
+        return new PreparedChat(base.conversation(), base.userId(), base.isNewConversation(),
+                base.aiHistory(), base.ragContext(), webContext, base.ragUsed(), webSearchUsed, webSources);
     }
 
     /**
@@ -245,11 +271,12 @@ public class ChatService {
      */
     @Transactional
     public ChatResponse sendMessage(ChatRequest request, String userEmail) {
-        log.info("Chat request from {} — conversationId: {}", userEmail, request.getConversationId());
+        log.info("Chat request from {} — conversationId: {}, webSearch: {}",
+                userEmail, request.getConversationId(), request.isUseWebSearch());
 
         PreparedChat prepared = prepareChat(request, userEmail);
-        String aiResponseText = aiChatService.chat(
-                request.getMessage(), prepared.aiHistory(), prepared.ragContext(), prepared.webContext());
+        String aiResponseText = ThinkingTagFilter.strip(aiChatService.chat(
+                request.getMessage(), prepared.aiHistory(), prepared.ragContext(), prepared.webContext()));
 
         ChatResponse.CodeBlock codeBlock = extractCodeBlock(aiResponseText);
 
@@ -286,11 +313,8 @@ public class ChatService {
     }
 
     /**
-     * Stream a response via SSE. The user message is saved before streaming;
-     * the assistant message is saved after the stream completes.
-     * NOTE: NOT @Transactional — the Flux is consumed AFTER this method returns,
-     * so a transaction here would close prematurely. Each DB operation manages
-     * its own transaction instead.
+     * Legacy synchronous preparation helper for SSE streaming.
+     * Prefer {@link #streamChatWithProgress} for real-time stage updates.
      */
     public StreamContext prepareStream(ChatRequest request, String userEmail) {
         PreparedChat prepared = prepareChat(request, userEmail);
@@ -303,15 +327,324 @@ public class ChatService {
     }
 
     /**
+     * Execute the full streaming pipeline asynchronously, emitting privacy-safe progress stages
+     * in real time before and during AI token generation, and supporting cancellation at any point.
+     */
+    public void streamChatWithProgress(
+            ChatRequest request,
+            String userEmail,
+            ChatStreamListener listener,
+            CancelToken cancelToken) {
+
+        CancelToken cancellation = cancelToken != null ? cancelToken : new CancelToken();
+
+        chatExecutor.execute(() -> {
+            try {
+                if (cancellation.isCancelled()) return;
+
+                boolean webMode = request.isUseWebSearch();
+                List<String> completedActions = new ArrayList<>();
+
+                emitProgress(listener, ChatProgressEvent.builder()
+                        .stage(Stage.UNDERSTANDING_QUERY)
+                        .label(webMode ? "Understanding your search query" : "Understanding your question")
+                        .webResearchRunning(false)
+                        .completedActions(List.copyOf(completedActions))
+                        .approach(webMode
+                                ? "Reviewing your query and checking whether live web research is needed"
+                                : "Reviewing your question and conversation context")
+                        .build());
+
+                BaseChatContext base = prepareBaseContext(request, userEmail);
+                if (cancellation.isCancelled()) return;
+
+                boolean hasValidDoc = isValidDocContext(base.ragContext());
+                if (hasValidDoc) {
+                    completedActions.add("Reviewed uploaded document context");
+                } else if (base.ragContext() != null && base.ragContext().startsWith("[DOCUMENT_PROCESSING]")) {
+                    completedActions.add("Checked uploaded document (still processing)");
+                } else if (base.ragContext() != null && base.ragContext().startsWith("[DOCUMENT_ERROR]")) {
+                    completedActions.add("Checked uploaded document (unavailable)");
+                } else if (base.historySize() > 1) {
+                    completedActions.add("Loaded conversation context");
+                }
+
+                String webContext = null;
+                List<ChatResponse.WebSource> webSources = null;
+                Integer sourcesCount = null;
+                String approach;
+
+                if (webMode) {
+                    if (isTrivialGreeting(request.getMessage())) {
+                        completedActions.add("Recognized greeting (web search skipped)");
+                        approach = "Answering your greeting directly without running a web search";
+                        emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.PREPARING_FINAL_ANSWER)
+                                .label("Preparing the final answer")
+                                .webResearchRunning(false)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach(approach)
+                                .build());
+                    } else if (!webSearchService.isAvailable()) {
+                        completedActions.add("Web search is unavailable in current configuration");
+                        approach = "Answering from available knowledge and conversation context";
+                        emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.PREPARING_FINAL_ANSWER)
+                                .label("Preparing the final answer")
+                                .webResearchRunning(false)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach(approach)
+                                .build());
+                    } else if (hasValidDoc && !aiChatService.needsWebSearch(request.getMessage(), base.ragContext())) {
+                        completedActions.add("Confirmed uploaded document covers your question");
+                        approach = "Answering primarily from your uploaded document context";
+                        emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.PREPARING_FINAL_ANSWER)
+                                .label("Preparing the final answer")
+                                .webResearchRunning(false)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach(approach)
+                                .build());
+                    } else {
+                        if (cancellation.isCancelled()) return;
+
+                        emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.STARTING_RESEARCH)
+                                .label("Starting web research")
+                                .webResearchRunning(true)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach("Initializing TinyFish web research for current external information")
+                                .build());
+
+                        WebSearchService.WebSearchOutcome outcome = executeWebSearchWithProgress(
+                                request.getMessage(), cancellation, completedActions, listener);
+
+                        if (cancellation.isCancelled()
+                                || outcome.status() == WebSearchService.SearchStatus.CANCELLED) {
+                            return;
+                        }
+
+                        List<WebSearchResult> webResults = outcome.results();
+                        webContext = webSearchService.buildWebContext(webResults);
+                        boolean hasWebResults = webContext != null;
+                        webSources = hasWebResults ? mapWebSources(webResults) : null;
+
+                        switch (outcome.status()) {
+                            case EMPTY -> {
+                                completedActions.add("Searched external websites — no matching results found");
+                                sourcesCount = 0;
+                                approach = "No matching web pages were found; answering from available knowledge";
+                            }
+                            case TIMED_OUT -> {
+                                completedActions.add("Web search timed out — continuing without live pages");
+                                sourcesCount = 0;
+                                approach = "Web research timed out; answering from available knowledge";
+                            }
+                            case FAILED -> {
+                                completedActions.add("Web search unavailable — continuing with available knowledge");
+                                sourcesCount = 0;
+                                approach = "External web search could not be reached; answering from available knowledge";
+                            }
+                            default -> {
+                                sourcesCount = webResults.size();
+                                approach = hasValidDoc
+                                        ? "Combining " + sourcesCount + " retrieved web sources with your document context"
+                                        : "Synthesizing " + sourcesCount + " retrieved web sources with clickable citations";
+                            }
+                        }
+
+                        emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.PREPARING_FINAL_ANSWER)
+                                .label("Preparing the final answer")
+                                .webResearchRunning(false)
+                                .sourcesCount(sourcesCount)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach(approach)
+                                .build());
+                    }
+                } else {
+                    approach = hasValidDoc
+                            ? "Answering using your uploaded document and conversation history"
+                            : "Answering directly from AI knowledge and conversation history";
+                    emitProgress(listener, ChatProgressEvent.builder()
+                            .stage(Stage.PREPARING_RESPONSE)
+                            .label("Preparing a response")
+                            .webResearchRunning(false)
+                            .completedActions(List.copyOf(completedActions))
+                            .approach(approach)
+                            .build());
+                }
+
+                if (cancellation.isCancelled()) return;
+
+                boolean webSearchUsed = webContext != null;
+                List<ChatResponse.WebSource> finalWebSources = webSources;
+                Integer finalSourcesCount = sourcesCount;
+                String finalApproach = approach;
+
+                emitProgress(listener, ChatProgressEvent.builder()
+                        .stage(Stage.GENERATING_ANSWER)
+                        .label("Generating answer")
+                        .webResearchRunning(false)
+                        .sourcesCount(finalSourcesCount)
+                        .completedActions(List.copyOf(completedActions))
+                        .approach(finalApproach)
+                        .build());
+
+                Flux<String> stream = aiChatService.streamChat(
+                        request.getMessage(), base.aiHistory(), base.ragContext(), webContext);
+
+                StringBuilder fullResponse = new StringBuilder();
+                Disposable subscription = stream.subscribe(
+                        token -> {
+                            if (cancellation.isCancelled()) {
+                                return;
+                            }
+                            fullResponse.append(token);
+                            listener.onToken(token);
+                        },
+                        error -> {
+                            if (!cancellation.isCancelled()) {
+                                listener.onError(error);
+                            }
+                        },
+                        () -> {
+                            if (cancellation.isCancelled()) {
+                                return;
+                            }
+                            List<String> doneActions = new ArrayList<>(completedActions);
+                            doneActions.add("Generated response");
+                            emitProgress(listener, ChatProgressEvent.builder()
+                                    .stage(Stage.FINALIZING_RESPONSE)
+                                    .label("Finalizing response")
+                                    .webResearchRunning(false)
+                                    .sourcesCount(finalSourcesCount)
+                                    .completedActions(doneActions)
+                                    .approach(finalApproach)
+                                    .build());
+
+                            saveStreamedResponse(base.conversation().getId(), fullResponse.toString());
+                            listener.onComplete(base.conversation().getId(), webSearchUsed, finalWebSources);
+                        }
+                );
+
+                cancellation.onCancel(subscription::dispose);
+            } catch (Exception ex) {
+                if (!cancellation.isCancelled()) {
+                    log.error("Streaming preparation failed: {}", ex.getMessage(), ex);
+                    listener.onError(ex);
+                }
+            }
+        });
+    }
+
+    private WebSearchService.WebSearchOutcome executeWebSearchWithProgress(
+            String query,
+            CancelToken cancellation,
+            List<String> completedActions,
+            ChatStreamListener listener) {
+
+        String purpose = "Answer the user's question with accurate, current information";
+        WebSearchService.WebSearchOutcome outcome = webSearchService.searchAndFetchDetailed(
+                query,
+                purpose,
+                cancellation::isCancelled,
+                update -> {
+                    if (cancellation.isCancelled()) return;
+                    switch (update.phase()) {
+                        case SEARCHING -> emitProgress(listener, ChatProgressEvent.builder()
+                                .stage(Stage.SEARCHING_WEBSITES)
+                                .label("Searching relevant websites")
+                                .webResearchRunning(true)
+                                .completedActions(List.copyOf(completedActions))
+                                .approach("Searching live web pages via TinyFish")
+                                .build());
+                        case COLLECTING -> {
+                            completedActions.add("Found " + update.totalSources() + " relevant search results");
+                            emitProgress(listener, ChatProgressEvent.builder()
+                                    .stage(Stage.COLLECTING_INFORMATION)
+                                    .label("Collecting information")
+                                    .detail(update.fetchedOrAttemptedCount() > 0
+                                            ? "Extracting content from top " + update.fetchedOrAttemptedCount() + " pages"
+                                            : "Processing search snippets")
+                                    .webResearchRunning(true)
+                                    .sourcesCount(update.totalSources())
+                                    .completedActions(List.copyOf(completedActions))
+                                    .approach("Extracting readable content from discovered web pages")
+                                    .build());
+                        }
+                        case REVIEWING -> {
+                            if (update.fetchedOrAttemptedCount() > 0 && update.failedCount() == 0) {
+                                completedActions.add("Extracted content from " + update.fetchedOrAttemptedCount() + " web pages");
+                            } else if (update.fetchedOrAttemptedCount() > 0) {
+                                completedActions.add("Extracted " + update.fetchedOrAttemptedCount() + " pages ("
+                                        + update.failedCount() + " unavailable; using snippets)");
+                            } else {
+                                completedActions.add("Used search snippets (" + update.totalSources()
+                                        + " sources; full page content unavailable)");
+                            }
+                            emitProgress(listener, ChatProgressEvent.builder()
+                                    .stage(Stage.REVIEWING_SOURCES)
+                                    .label("Reviewing retrieved sources")
+                                    .webResearchRunning(false)
+                                    .sourcesCount(update.totalSources())
+                                    .completedActions(List.copyOf(completedActions))
+                                    .approach("Reviewing " + update.totalSources() + " retrieved sources before answering")
+                                    .build());
+                        }
+                    }
+                });
+
+        // Fallback if a unit test mock only stubbed searchAndFetch()
+        if (outcome == null) {
+            emitProgress(listener, ChatProgressEvent.builder()
+                    .stage(Stage.SEARCHING_WEBSITES)
+                    .label("Searching relevant websites")
+                    .webResearchRunning(true)
+                    .completedActions(List.copyOf(completedActions))
+                    .approach("Searching live web pages via TinyFish")
+                    .build());
+            List<WebSearchResult> fallbackResults = webSearchService.searchAndFetch(query, purpose);
+            if (fallbackResults == null || fallbackResults.isEmpty()) {
+                return WebSearchService.WebSearchOutcome.empty();
+            }
+            completedActions.add("Found " + fallbackResults.size() + " relevant search results");
+            emitProgress(listener, ChatProgressEvent.builder()
+                    .stage(Stage.REVIEWING_SOURCES)
+                    .label("Reviewing retrieved sources")
+                    .webResearchRunning(false)
+                    .sourcesCount(fallbackResults.size())
+                    .completedActions(List.copyOf(completedActions))
+                    .approach("Reviewing " + fallbackResults.size() + " retrieved sources before answering")
+                    .build());
+            return new WebSearchService.WebSearchOutcome(
+                    fallbackResults,
+                    WebSearchService.SearchStatus.SUCCESS,
+                    fallbackResults.size(),
+                    fallbackResults.size(),
+                    0);
+        }
+
+        return outcome;
+    }
+
+    private void emitProgress(ChatStreamListener listener, ChatProgressEvent event) {
+        if (listener != null) {
+            listener.onProgress(event);
+        }
+    }
+
+    /**
      * Save the completed streamed response.
      */
     @Transactional
     public void saveStreamedResponse(Long conversationId, String fullContent) {
-        ChatResponse.CodeBlock codeBlock = extractCodeBlock(fullContent);
+        String sanitized = ThinkingTagFilter.strip(fullContent);
+        ChatResponse.CodeBlock codeBlock = extractCodeBlock(sanitized);
         ChatMessage botMsg = ChatMessage.builder()
                 .conversation(Conversation.builder().id(conversationId).build())
                 .role(MessageRole.ASSISTANT)
-                .content(fullContent)
+                .content(sanitized)
                 .codeBlock(codeBlock != null ? serializeCodeBlock(codeBlock) : null)
                 .build();
         chatMessageRepository.save(botMsg);
@@ -379,6 +712,15 @@ public class ChatService {
         return null;
     }
 
+    private record BaseChatContext(
+            Conversation conversation,
+            Long userId,
+            boolean isNewConversation,
+            int historySize,
+            List<Message> aiHistory,
+            String ragContext,
+            boolean ragUsed) {}
+
     private record PreparedChat(
             Conversation conversation,
             Long userId,
@@ -395,4 +737,57 @@ public class ChatService {
      */
     public record StreamContext(Long conversationId, Long userId, Flux<String> stream,
                                 boolean webSearchUsed, List<ChatResponse.WebSource> webSources) {}
+
+    /**
+     * Callbacks for real-time progress and token streaming.
+     */
+    public interface ChatStreamListener {
+        void onProgress(ChatProgressEvent event);
+        void onToken(String token);
+        void onComplete(Long conversationId, boolean webSearchUsed, List<ChatResponse.WebSource> webSources);
+        void onError(Throwable error);
+    }
+
+    /**
+     * Thread-safe cancellation token shared between controller SSE emitter and service pipeline.
+     */
+    public static final class CancelToken {
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicReference<Runnable> onCancelHook = new AtomicReference<>();
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        public void cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                Runnable hook = onCancelHook.getAndSet(null);
+                if (hook != null) {
+                    try {
+                        hook.run();
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+
+        public void onCancel(Runnable hook) {
+            if (cancelled.get()) {
+                if (hook != null) {
+                    try {
+                        hook.run();
+                    } catch (Exception ignored) {}
+                }
+                return;
+            }
+            onCancelHook.set(hook);
+            if (cancelled.get()) {
+                Runnable pending = onCancelHook.getAndSet(null);
+                if (pending != null) {
+                    try {
+                        pending.run();
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
 }
