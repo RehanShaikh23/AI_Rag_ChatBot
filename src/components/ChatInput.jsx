@@ -108,7 +108,7 @@ export default function ChatInput({
           onKeyDown={handleKeyDown}
           placeholder={
             webSearchEnabled
-              ? 'Ask anything — Web Search will research live sources...'
+              ? 'Ask anything. Web Search will research live sources...'
               : placeholder
           }
           rows={2}
